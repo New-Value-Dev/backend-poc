@@ -42,7 +42,7 @@ from app.services.activity_service import (
 )
 from app.services.llm import LLMError
 from app.services.llm.factory import get_llm_provider
-from app.services.llm_usage_service import usage_sink
+from app.services.llm_usage_service import isolated_usage_sink
 from app.services.notification_service import (
     NotificationType,
     notification_service_for,
@@ -229,7 +229,10 @@ def run_quiz_generation_task(job_id: int) -> None:
         try:
             provider = get_llm_provider(
                 settings,
-                on_usage=usage_sink(db, user_id=job.user_id, project_id=job.project_id),
+                # 배치가 스레드 풀에서 동시에 돌므로 세션을 공유하지 않는 콜백을 쓴다
+                on_usage=isolated_usage_sink(
+                    user_id=job.user_id, project_id=job.project_id
+                ),
             )
             job.provider = provider.name
 
@@ -388,6 +391,16 @@ def run_quiz_generation_task(job_id: int) -> None:
                 db.commit()
             logger.warning("quiz generation %s failed: %s", job_id, exc)
             finish(Action.QUIZ_GENERATE_FAIL, 0)
+        except Exception as exc:
+            # 예상 못 한 오류도 잡을 FAILED 로 닫는다 — 아니면 영원히 RUNNING 으로 폴링된다
+            logger.exception("quiz generation %s crashed", job_id)
+            db.rollback()
+            job = jobs.get(job_id)
+            if job is not None:
+                job.status = QUIZ_GEN_STATUS_FAILED
+                job.error = f"{type(exc).__name__}: {exc}"[:2000]
+                db.commit()
+                finish(Action.QUIZ_GENERATE_FAIL, 0)
     finally:
         db.close()
 

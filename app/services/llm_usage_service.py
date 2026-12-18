@@ -55,6 +55,40 @@ def usage_sink(
     return _sink
 
 
+def isolated_usage_sink(
+    *, user_id: int | None, project_id: int | None
+) -> Callable[[LLMUsageEvent], None]:
+    """스레드 풀 워커에서 호출돼도 안전한 콜백 — 호출마다 자체 세션을 열고 닫는다.
+
+    `usage_sink` 는 호출자의 세션을 공유하므로, 여러 스레드가 동시에 LLM 을 부르는
+    작업(퀴즈 배치 생성 등)에서는 쓰면 안 된다 (Session 은 스레드 안전하지 않다).
+    """
+    from app.core.database import SessionLocal
+
+    def _sink(event: LLMUsageEvent) -> None:
+        session = SessionLocal()
+        try:
+            LLMUsageRepository(session).add(
+                feature=event.feature,
+                model=event.model,
+                status=event.status,
+                user_id=user_id,
+                project_id=project_id,
+                prompt_tokens=event.prompt_tokens,
+                completion_tokens=event.completion_tokens,
+                total_tokens=event.total_tokens,
+                latency_ms=event.latency_ms,
+                error_message=event.error_message,
+            )
+        except Exception:
+            session.rollback()
+            logger.exception("LLM usage log 기록 실패 (feature=%s)", event.feature)
+        finally:
+            session.close()
+
+    return _sink
+
+
 def usage_summary(db: Session, start: datetime, end: datetime, settings: Settings | None = None) -> dict:
     """관리자 대시보드용 구간 토큰/추정비용/성공-실패 집계"""
     settings = settings or get_settings()
